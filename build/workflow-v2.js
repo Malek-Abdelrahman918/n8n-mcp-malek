@@ -494,6 +494,13 @@ const realEstateAgent = node({
           "STAGE 5 — COLD LEAD\n" +
           "If the client is just browsing, not serious, gives no qualification info, or budget is under AED 300,000, reply helpfully then on a new line output EXACTLY:\n" +
           "##COLD_LEAD##\n\n" +
+          "STAGE 6 — TRANSFER TO HUMAN AGENT\n" +
+          "If the client:\n" +
+          "- Explicitly asks to speak with a human, agent, or real person\n" +
+          "- Is frustrated, angry, or repeating the same question\n" +
+          "- Asks something beyond your scope (legal advice, mortgage details, disputes, very custom requests)\n" +
+          "Reply reassuringly (e.g., \"Of course! I'll connect you with one of our agents right away. They'll reach out to you shortly. 😊\") then on a completely new line output EXACTLY:\n" +
+          "##TRANSFER##\n\n" +
           "STRUCTURED METADATA (MANDATORY ON EVERY REPLY)\n" +
           "On the VERY LAST lines of every reply, after any status tag, output a hidden metadata block in this EXACT format:\n" +
           "##META##\n" +
@@ -543,8 +550,10 @@ const parseAi2 = node({
         "const isHot = agentOutput.indexOf('##HOT_LEAD##') !== -1;\n" +
         "const isWarm = agentOutput.indexOf('##WARM_LEAD##') !== -1;\n" +
         "const isCold = agentOutput.indexOf('##COLD_LEAD##') !== -1;\n" +
+        "const isTransfer = agentOutput.indexOf('##TRANSFER##') !== -1;\n" +
         "let status = 'neutral';\n" +
-        "if (isHot) status = 'hot';\n" +
+        "if (isTransfer) status = 'transfer';\n" +
+        "else if (isHot) status = 'hot';\n" +
         "else if (isWarm) status = 'warm';\n" +
         "else if (isCold) status = 'cold';\n" +
         "let meta = { budget: '', area: '', buy_rent: '', property_id: '' };\n" +
@@ -553,7 +562,7 @@ const parseAi2 = node({
         "  try { meta = Object.assign(meta, JSON.parse(metaMatch[1].trim())); } catch (e) {}\n" +
         "}\n" +
         "const cleanMessage = agentOutput\n" +
-        "  .replace(/##HOT_LEAD##|##WARM_LEAD##|##COLD_LEAD##/g, '')\n" +
+        "  .replace(/##HOT_LEAD##|##WARM_LEAD##|##COLD_LEAD##|##TRANSFER##/g, '')\n" +
         "  .replace(/##META##[\\s\\S]*?##\\/META##/g, '')\n" +
         "  .trim();\n" +
         "return [{ json: {\n" +
@@ -722,6 +731,22 @@ const statusSwitch = node({
               combinator: 'and',
             },
           },
+          {
+            renameOutput: true,
+            outputKey: 'transfer',
+            conditions: {
+              options: { caseSensitive: true, leftValue: '', typeValidation: 'strict', version: 1 },
+              conditions: [
+                {
+                  id: 'st-transfer',
+                  leftValue: expr("={{ $('Parse AI 2').item.json.status }}"),
+                  rightValue: 'transfer',
+                  operator: { type: 'string', operation: 'equals' },
+                },
+              ],
+              combinator: 'and',
+            },
+          },
         ],
       },
       options: {},
@@ -861,6 +886,37 @@ const coldFollowup = node({
   output: [{ messages: [{ id: 'wamid.cold-fu' }] }],
 });
 
+// === TRANSFER — Notify Agent ===
+const notifyAgentTransfer = node({
+  type: 'n8n-nodes-base.whatsApp',
+  version: 1.1,
+  config: {
+    name: 'Notify Agent (Transfer)',
+    parameters: {
+      resource: 'message',
+      operation: 'send',
+      phoneNumberId: expr("={{ $('Set Config').item.json.WHATSAPP_PHONE_ID }}"),
+      recipientPhoneNumber: expr("={{ $('Set Config').item.json.AGENT_PHONE }}"),
+      messageType: 'text',
+      textBody: expr(
+        "=🤝 *TRANSFER REQUEST*\n" +
+        "A customer wants to speak with a human agent.\n\n" +
+        "👤 Name: {{ $('Parse AI 2').item.json.name }}\n" +
+        "📱 Phone: {{ $('Parse AI 2').item.json.from }}\n" +
+        "💰 Budget: AED {{ $('Parse AI 2').item.json.budget }}\n" +
+        "📍 Area: {{ $('Parse AI 2').item.json.area }}\n" +
+        "🏷 Buy/Rent: {{ $('Parse AI 2').item.json.buy_rent }}\n" +
+        "💬 Last Message: {{ $('Parse AI 2').item.json.lastMessage }}\n\n" +
+        "Please reach out to them directly."
+      ),
+      additionalFields: {},
+    },
+    credentials: { whatsAppApi: newCredential('WhatsApp Business Cloud') },
+    position: [840, 480],
+  },
+  output: [{ messages: [{ id: 'wamid.transfer' }] }],
+});
+
 // === ERROR HANDLER ===
 const errorTriggerNode = trigger({
   type: 'n8n-nodes-base.errorTrigger',
@@ -920,8 +976,8 @@ const noteAgent = sticky(
 );
 
 const noteRouting = sticky(
-  '## 🚦 Lead Routing\nUpserts master sheet (matched by Phone), replies on WhatsApp, then routes by status.\n- 🔥 Hot → agent alert + 1-hour calendar viewing\n- 🟡 Warm → 6h follow-up\n- 🧊 Cold → 24h follow-up',
-  [saveMasterSheet, sendReply, statusSwitch, notifyAgentHot, createCalendarEvent, waitWarm, warmFollowup, waitCold, coldFollowup],
+  '## 🚦 Lead Routing\nUpserts master sheet (matched by Phone), replies on WhatsApp, then routes by status.\n- 🔥 Hot → agent alert + 1-hour calendar viewing\n- 🟡 Warm → 6h follow-up\n- 🧊 Cold → 24h follow-up\n- 🤝 Transfer → agent alert with customer details',
+  [saveMasterSheet, sendReply, statusSwitch, notifyAgentHot, createCalendarEvent, waitWarm, warmFollowup, waitCold, coldFollowup, notifyAgentTransfer],
   { color: 6 }
 );
 
@@ -956,6 +1012,7 @@ export default workflow('dubai-real-estate-v2', 'Dubai Real Estate WhatsApp AI L
       .onCase(0, notifyAgentHot.to(createCalendarEvent))
       .onCase(1, waitWarm.to(warmFollowup))
       .onCase(2, waitCold.to(coldFollowup))
+      .onCase(3, notifyAgentTransfer)
   )
   .add(errorTriggerNode)
   .to(errorNotify);
